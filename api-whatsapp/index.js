@@ -1,4 +1,6 @@
-const { default: makeWASocket, DisconnectReason, initAuthCreds, BufferJSON, proto } = require('@whiskeysockets/baileys');
+const baileys = require('@whiskeysockets/baileys');
+const makeWASocket = baileys.default;
+const { DisconnectReason, initAuthCreds, BufferJSON, proto, fetchLatestBaileysVersion, Browsers } = baileys;
 const pino = require('pino');
 const http = require('http');
 const https = require('https');
@@ -6,7 +8,7 @@ const url = require('url');
 const fs = require('fs');
 const mysql = require('mysql2/promise');
 
-// Configuração do pool do MySQL apontando para as variáveis que você configurou no Render
+// Configuração do pool do MySQL apontando para as variáveis do Render
 const pool = mysql.createPool({
     host: process.env.DB_HOST,
     user: process.env.DB_USER,
@@ -20,8 +22,10 @@ const pool = mysql.createPool({
 let sock = null;
 let latestQr = null;
 let isResetting = false;
+let isConnecting = false;
+let lastStatusMsg = 'Iniciando conexão com o WhatsApp...';
 
-// Função para gravar e ler as chaves de sessão direto no MySQL do cPanel
+// Grava e lê as chaves de sessão direto no MySQL do cPanel
 async function useMySQLAuthState() {
     const readData = async (id) => {
         const [rows] = await pool.query('SELECT session_data FROM sessions_api_whatsapp WHERE session_id = ?', [id]);
@@ -78,7 +82,9 @@ async function useMySQLAuthState() {
 
 async function limparSessaoCompleta() {
     isResetting = true;
+    isConnecting = false;
     latestQr = null;
+    lastStatusMsg = 'Limpando sessão antiga...';
 
     if (sock) {
         try {
@@ -111,53 +117,88 @@ async function limparSessaoCompleta() {
 }
 
 async function connectToWhatsApp() {
-    const { state, saveCreds } = await useMySQLAuthState();
+    if (isConnecting || isResetting) return;
+    isConnecting = true;
+    lastStatusMsg = 'Conectando aos servidores do WhatsApp...';
 
-    sock = makeWASocket({
-        auth: state,
-        logger: pino({ level: 'silent' })
-    });
+    try {
+        const { state, saveCreds } = await useMySQLAuthState();
 
-    sock.ev.on('connection.update', async (update) => {
-        if (isResetting) return;
-
-        const { connection, lastDisconnect, qr } = update;
-
-        if (qr) {
-            latestQr = qr;
-        }
-
-        if (connection === 'close') {
-            latestQr = null;
-            const statusCode = (lastDisconnect?.error)?.output?.statusCode;
-            const wasLoggedOut = statusCode === DisconnectReason.loggedOut;
-
-            if (wasLoggedOut) {
-                console.log('WhatsApp desconectado pelo aparelho. Limpando sessão e gerando novo QR Code...');
-                try {
-                    await limparSessaoCompleta();
-                } catch (err) {
-                    console.log('Erro ao limpar sessão após logout:', err.message);
-                }
-                setTimeout(() => connectToWhatsApp(), 1000);
-            } else {
-                setTimeout(() => connectToWhatsApp(), 2000);
+        let version;
+        try {
+            if (typeof fetchLatestBaileysVersion === 'function') {
+                const vInfo = await fetchLatestBaileysVersion();
+                version = vInfo.version;
+                console.log('Versão WA Web obtida:', version);
             }
-        } else if (connection === 'open') {
-            latestQr = null;
-            console.log('WhatsApp conectado com sucesso! ID:', sock?.user?.id);
-            try {
-                const groups = await sock.groupFetchAllParticipating();
-                let txt = "LISTA DOS MEUS GRUPOS DO WHATSAPP:\n\n";
-                for (const [jid, group] of Object.entries(groups)) {
-                    txt += `Grupo: "${group.subject}"\nID: ${jid}\n-----------------------------------\n`;
-                }
-                fs.writeFileSync('./grupos.txt', txt);
-            } catch (err) {}
+        } catch (vErr) {
+            console.log('Aviso ao obter versão WA Web:', vErr.message);
         }
-    });
 
-    sock.ev.on('creds.update', saveCreds);
+        sock = makeWASocket({
+            ...(version ? { version } : {}),
+            auth: state,
+            logger: pino({ level: 'warn' }),
+            browser: Browsers ? Browsers.macOS('Chrome') : ['Chrome (Linux)', '', ''],
+            connectTimeoutMs: 60000,
+            defaultQueryTimeoutMs: 60000,
+            keepAliveIntervalMs: 25000,
+            syncFullHistory: false
+        });
+
+        isConnecting = false;
+
+        sock.ev.on('connection.update', async (update) => {
+            if (isResetting) return;
+
+            const { connection, lastDisconnect, qr } = update;
+
+            if (qr) {
+                latestQr = qr;
+                lastStatusMsg = 'QR Code pronto! Aponte a câmera do WhatsApp.';
+                console.log('Novo QR Code gerado com sucesso!');
+            }
+
+            if (connection === 'close') {
+                latestQr = null;
+                const statusCode = (lastDisconnect?.error)?.output?.statusCode;
+                const errMsg = lastDisconnect?.error?.message || 'Conexão encerrada';
+                lastStatusMsg = `Desconectado (${statusCode || 'erro'}): ${errMsg}. Tentando novamente...`;
+                console.log(lastStatusMsg);
+
+                const wasLoggedOut = statusCode === DisconnectReason.loggedOut;
+                if (wasLoggedOut) {
+                    try {
+                        await limparSessaoCompleta();
+                    } catch (err) {
+                        console.log('Erro ao limpar sessão após logout:', err.message);
+                    }
+                    setTimeout(() => connectToWhatsApp(), 1500);
+                } else {
+                    setTimeout(() => connectToWhatsApp(), 3000);
+                }
+            } else if (connection === 'open') {
+                latestQr = null;
+                lastStatusMsg = 'WhatsApp Conectado!';
+                console.log('WhatsApp conectado com sucesso! ID:', sock?.user?.id);
+                try {
+                    const groups = await sock.groupFetchAllParticipating();
+                    let txt = "LISTA DOS MEUS GRUPOS DO WHATSAPP:\n\n";
+                    for (const [jid, group] of Object.entries(groups)) {
+                        txt += `Grupo: "${group.subject}"\nID: ${jid}\n-----------------------------------\n`;
+                    }
+                    fs.writeFileSync('./grupos.txt', txt);
+                } catch (err) {}
+            }
+        });
+
+        sock.ev.on('creds.update', saveCreds);
+    } catch (err) {
+        isConnecting = false;
+        lastStatusMsg = 'Erro ao iniciar WhatsApp: ' + err.message;
+        console.log(lastStatusMsg);
+        setTimeout(() => connectToWhatsApp(), 5000);
+    }
 }
 
 connectToWhatsApp();
@@ -226,11 +267,13 @@ const server = http.createServer(async (req, res) => {
             const autoRefresh = !qrImageUrl ? `<meta http-equiv="refresh" content="3">` : '';
             res.end(`
                 ${autoRefresh}
-                <div style="text-align:center; font-family:sans-serif; margin-top:40px; background:#111; color:#fff; padding:20px; border-radius:10px; width:400px; margin-left:auto; margin-right:auto;">
-                    <h2>Leia com o seu WhatsApp</h2>
-                    ${qrImageUrl ? `<img src="${qrImageUrl}" alt="QR Code" style="border:10px solid white; border-radius:10px;" />` : `<p>Gerando QR Code, aguarde 3 segundos...</p>`}
+                <div style="text-align:center; font-family:sans-serif; margin-top:30px; background:#111; color:#fff; padding:22px; border-radius:10px; max-width:420px; margin-left:auto; margin-right:auto;">
+                    <h2 style="margin-top:0;">Leia com o seu WhatsApp</h2>
+                    ${qrImageUrl
+                        ? `<img src="${qrImageUrl}" alt="QR Code" style="border:10px solid white; border-radius:10px; width:260px; height:260px;" />`
+                        : `<p>Gerando QR Code, aguarde 3 segundos...</p><p style="font-size:12px; color:#aaa;">Status: ${lastStatusMsg}</p>`}
                     <br><br>
-                    <a href="/grupos.txt" style="color:#4CAF50; font-size:16px;">Ver Grupos</a>
+                    <a href="/grupos.txt" style="color:#4CAF50; font-size:15px;">Ver Grupos</a>
                 </div>
             `);
         } else {
@@ -255,7 +298,6 @@ const server = http.createServer(async (req, res) => {
         return;
     }
 
-    // ROTA /reset ACIONADA PELO BOTÃO "FORÇAR NOVO QR CODE" DO PAINEL
     if ((req.method === 'POST' || req.method === 'GET') && parsedUrl.pathname === '/reset') {
         req.resume();
         try {
@@ -268,7 +310,7 @@ const server = http.createServer(async (req, res) => {
             res.end(JSON.stringify({
                 ok: true,
                 success: true,
-                message: 'Sessão encerrada e tabela sessions_api_whatsapp limpa! Gerando novo QR Code...'
+                message: 'Sessão encerrada e tabela limpa! Gerando novo QR Code...'
             }));
         } catch (err) {
             res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -297,7 +339,6 @@ const server = http.createServer(async (req, res) => {
                 }
 
                 if (!sock || !sock.user) {
-                    console.log('Erro: Tentativa de envio com WhatsApp desconectado (leia o QR Code).');
                     res.writeHead(500, { 'Content-Type': 'application/json' });
                     res.end(JSON.stringify({ error: 'WhatsApp desconectado. Escaneie o QR Code.' }));
                     return;
@@ -348,4 +389,4 @@ const server = http.createServer(async (req, res) => {
 });
 
 const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => {});
+server.listen(PORT, () => console.log('Servidor WhatsApp rodando na porta', PORT));
